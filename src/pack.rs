@@ -2,7 +2,8 @@ use crate::coder::Result;
 use crate::consume::{consume_byte, consume_byte_arrays, consume_bytes};
 use crate::error::err;
 use crate::fast::CowSlice;
-use crate::pack_ints::SizedInt;
+use crate::pack_ints::{Int, SizedInt};
+use crate::pack_shared::PackingTrait;
 use alloc::vec::Vec;
 
 /// Possible states per byte in descending order. Each packed byte will use `log2(states)` bits.
@@ -17,8 +18,9 @@ enum Packing {
     _2,
 }
 
-impl Packing {
-    fn new(max: u8) -> Self {
+impl PackingTrait for Packing {
+    fn new<T: crate::pack_ints::SizedUInt>(max: T) -> Self {
+        let max: u8 = bytemuck::must_cast(max);
         match max {
             // We could encode max 0 as nothing, but that could allocate unbounded memory when decoding.
             0..=1 => Self::_2,
@@ -30,15 +32,19 @@ impl Packing {
         }
     }
 
-    fn write(self, out: &mut Vec<u8>, offset_by_min: bool) {
+    fn write<T: crate::pack_ints::SizedUInt>(self, out: &mut Vec<u8>, offset_by_min: bool) {
+        // pack_ints::Packing needs generics, we only use this on u8 here.
+        assert_eq!(core::mem::size_of::<T>(), 1);
         // Encoded in such a way such that 0 is `Self::_256` and higher numbers are smaller packing.
         // Also makes `Self::_256` with offset_by_min = true is unrepresentable.
         out.push(self as u8 * 2 - offset_by_min as u8);
     }
+}
 
+impl Packing {
     fn read(input: &mut &[u8]) -> Result<(Self, bool)> {
         let v = consume_byte(input)?;
-        let p_u8 = crate::nightly::div_ceil_u8(v, 2);
+        let p_u8 = v.div_ceil(2);
         let offset_by_min = v & 1 != 0;
         let p = match p_u8 {
             0 => Self::_256,
@@ -93,20 +99,16 @@ pub fn pack_bytes<T: Byte>(bytes: &mut [T], out: &mut Vec<u8>) {
         out.extend_from_slice(bytemuck::must_cast_slice(bytes));
         return;
     }
-    let (min, max) = crate::pack_ints::minmax(bytes);
 
-    // i8 packs as u8 if positive.
-    let basic_packing = if min >= T::default() {
-        Packing::new(bytemuck::must_cast(max))
-    } else {
-        Packing::_256 // Any negative i8 as u8 is > 15 and can't be packed without offset_packing.
-    };
-
-    // u8::wrapping_sub == i8::wrapping_sub, so we can use u8s from here onward.
-    let min: u8 = bytemuck::must_cast(min);
-    let max: u8 = bytemuck::must_cast(max);
+    let (basic_packing, min_max) =
+        crate::pack_shared::basic_packing_and_signed_min_max_cast_to_unsigned(bytes, out);
     let bytes: &mut [u8] = bytemuck::must_cast_slice_mut(bytes);
-    pack_bytes_unsigned(bytes, out, basic_packing, min, max);
+
+    // <T as SizedInt>::Unsigned for T: Byte is always u8, but we can't prove
+    // that here, so we perform this cast which doesn't change the underlying type.
+    let min_max = min_max.map(|(min, max)| (bytemuck::must_cast(min), bytemuck::must_cast(max)));
+
+    pack_bytes_unsigned(bytes, out, basic_packing, min_max);
 }
 
 /// [`pack_bytes`] but after i8s have been cast to u8s.
@@ -114,23 +116,9 @@ fn pack_bytes_unsigned(
     bytes: &mut [u8],
     out: &mut Vec<u8>,
     basic_packing: Packing,
-    min: u8,
-    max: u8,
+    min_max: Option<(u8, u8)>,
 ) {
-    // If subtracting min from all bytes results in a better packing do it, otherwise don't bother.
-    let offset_packing = Packing::new(max.wrapping_sub(min));
-    let p = if offset_packing > basic_packing && bytes.len() > 5 {
-        for b in bytes.iter_mut() {
-            *b = b.wrapping_sub(min);
-        }
-        offset_packing.write(out, true);
-        out.push(min);
-        offset_packing
-    } else {
-        basic_packing.write(out, false);
-        basic_packing
-    };
-
+    let p = crate::pack_shared::offset_packing(bytes, out, basic_packing, min_max);
     match p {
         Packing::_256 => out.extend_from_slice(bytes),
         Packing::_16 => pack_arithmetic::<16>(bytes, out),
@@ -201,6 +189,39 @@ pub fn pack_bytes_less_than<const N: usize>(bytes: &[u8], out: &mut Vec<u8>) {
     }
 }
 
+fn check_less_than_u8<const N: usize, const HISTOGRAM: usize, const FACTOR: usize>(
+    unpacked: &[u8],
+) -> Result<[usize; HISTOGRAM]> {
+    check_less_than::<u8, N, HISTOGRAM, FACTOR>(bytemuck::must_cast_slice(unpacked))
+}
+
+pub fn check_less_than<
+    T: Int + Into<usize>,
+    const N: usize,
+    const HISTOGRAM: usize,
+    const FACTOR: usize,
+>(
+    unpacked: &[T::Une],
+) -> Result<[usize; HISTOGRAM]> {
+    assert!(FACTOR >= N);
+    debug_assert!(unpacked
+        .iter()
+        .all(|&v| T::from_unaligned(v).into() < FACTOR));
+    if FACTOR > N
+        && unpacked
+            .iter()
+            .copied()
+            .map(T::from_unaligned)
+            .max()
+            .map(Into::into)
+            .unwrap_or(0)
+            >= N
+    {
+        return invalid_packing();
+    }
+    Ok(core::array::from_fn(|_| unreachable!("HISTOGRAM not 0")))
+}
+
 /// Like `unpack_bytes` but all values are less than `N` so it can avoid encoding the packing.
 /// Bytes returned by this function are guaranteed less than `N`.
 ///
@@ -214,19 +235,6 @@ pub fn unpack_bytes_less_than<'a, const N: usize, const HISTOGRAM: usize>(
     out: &mut CowSlice<'a, u8>,
 ) -> Result<[usize; HISTOGRAM]> {
     assert!(HISTOGRAM == N || HISTOGRAM == 0);
-
-    /// Checks that `unpacked` bytes are less than `N`. All of `unpacked` is assumed to be < `FACTOR`.
-    /// `HISTOGRAM` must be 0.
-    fn check_less_than<const N: usize, const HISTOGRAM: usize, const FACTOR: usize>(
-        unpacked: &[u8],
-    ) -> Result<[usize; HISTOGRAM]> {
-        assert!(FACTOR >= N);
-        debug_assert!(unpacked.iter().all(|&v| (v as usize) < FACTOR));
-        if FACTOR > N && unpacked.iter().copied().max().unwrap_or(0) as usize >= N {
-            return invalid_packing();
-        }
-        Ok(core::array::from_fn(|_| unreachable!("HISTOGRAM not 0")))
-    }
 
     /// Returns `Ok(histogram)` if buckets after `OUT` are 0.
     fn check_histogram<const IN: usize, const OUT: usize>(
@@ -244,7 +252,7 @@ pub fn unpack_bytes_less_than<'a, const N: usize, const HISTOGRAM: usize>(
         let bytes = consume_bytes(input, length)?;
         out.set_borrowed(bytes);
         return if HISTOGRAM == 0 {
-            check_less_than::<N, HISTOGRAM, 256>(bytes)
+            check_less_than_u8::<N, HISTOGRAM, 256>(bytes)
         } else {
             check_histogram(crate::histogram::histogram(bytes))
         };
@@ -269,10 +277,10 @@ pub fn unpack_bytes_less_than<'a, const N: usize, const HISTOGRAM: usize>(
         let original_input = *input;
         unpack_arithmetic::<FACTOR>(input, length, out)?;
         if HISTOGRAM == 0 {
-            check_less_than::<N, HISTOGRAM, FACTOR>(out)
+            check_less_than_u8::<N, HISTOGRAM, FACTOR>(out)
         } else {
             let floor = length / divisor;
-            let ceil = crate::nightly::div_ceil_usize(length, divisor);
+            let ceil = length.div_ceil(divisor);
             let whole = &original_input[..floor];
 
             // Can only `partial_with_garbage % FACTOR` partial_length times as the rest are undefined garbage.
@@ -327,6 +335,7 @@ pub fn unpack_bytes_less_than<'a, const N: usize, const HISTOGRAM: usize>(
                 })
             };
             if let Ok(h) = histogram {
+                debug_assert!(check_less_than_u8::<N, 0, FACTOR>(out).is_ok());
                 debug_assert_eq!(
                     h,
                     check_histogram(crate::histogram::histogram(out)).unwrap()
@@ -431,7 +440,7 @@ fn unpack_arithmetic<const FACTOR: usize>(
 
     // TODO STRICT: check that packed.all(|&b| b < FACTOR.powi(divisor)).
     let floor = unpacked_len / divisor;
-    let ceil = crate::nightly::div_ceil_usize(unpacked_len, divisor);
+    let ceil = unpacked_len.div_ceil(divisor);
     let packed = consume_bytes(input, ceil)?;
 
     debug_assert!(out.is_empty());
@@ -658,15 +667,18 @@ mod tests {
     bench_n!(bench_unpack_arithmetic, 2, 3, 4, 6, 16);
 
     fn test_pack_bytes_less_than_n<const N: usize, const FACTOR: usize>() {
-        for n in [1, 11, 97, 991, 10007].into_iter().flat_map(|n_prime| {
-            let divisor = if FACTOR == 256 {
-                1
-            } else {
-                super::factor_to_divisor::<FACTOR>()
-            };
-            let n_factor = crate::nightly::div_ceil_usize(n_prime, divisor) * divisor;
-            [n_factor, n_prime]
-        }) {
+        for n in [1usize, 11, 97, 991, 10007]
+            .into_iter()
+            .flat_map(|n_prime| {
+                let divisor = if FACTOR == 256 {
+                    1
+                } else {
+                    super::factor_to_divisor::<FACTOR>()
+                };
+                let n_factor = n_prime.div_ceil(divisor) * divisor;
+                [n_factor, n_prime]
+            })
+        {
             let bytes: Vec<_> = crate::random_data(n)
                 .into_iter()
                 .map(|v: usize| (v % N as usize) as u8)
